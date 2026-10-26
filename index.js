@@ -8,12 +8,13 @@ const readline = require('readline');
 const COOLDOWN_DAYS = 3; 
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN; 
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;   
+const DASHBOARD_API_URL = 'http://127.0.0.1:8000';
 // ===================================================
 
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 const question = (text) => new Promise((resolve) => rl.question(text, resolve));
 
-// Siapkan database
+// Siapkan database lokal JSON
 const dbFile = './db_autoreply.json';
 let db = {};
 if (fs.existsSync(dbFile)) {
@@ -34,7 +35,7 @@ function shouldReply(senderId) {
     return (now - lastReplied) >= (COOLDOWN_DAYS * 24 * 60 * 60 * 1000);
 }
 
-// Fungsi Notif ke Telegram (Versi Aman Tanpa Markdown)
+// Fungsi Notif ke Telegram (Tetap Mandiri & Aman)
 async function sendTelegramLog(pesanLog) {
     if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
         console.error('[TELEGRAM ERROR] TELEGRAM_BOT_TOKEN atau TELEGRAM_CHAT_ID belum terbaca dari .env!');
@@ -54,6 +55,45 @@ async function sendTelegramLog(pesanLog) {
         }
     } catch (err) {
         console.error('[TELEGRAM NETWORK ERROR]', err.message);
+    }
+}
+
+// Fungsi Setor Data Pelanggan Baru ke Dashboard MySQL
+async function setorKeDashboard(namaPelanggan, nomorPelanggan, statusPesan) {
+    try {
+        await fetch(`${DASHBOARD_API_URL}/api/setor-wa`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                nama_pelanggan: namaPelanggan,
+                nomor_wa: nomorPelanggan,
+                status_pesan: statusPesan
+            })
+        });
+        console.log(`[MYSQL SUCCESS] Data ${nomorPelanggan} tercatat di Dashboard.`);
+    } catch (err) {
+        console.error('[MYSQL WARNING] Gagal setor ke Dashboard:', err.message);
+    }
+}
+
+// Fungsi Sinkronisasi Histori Lama dari db_autoreply.json ke MySQL saat Bot Nyala
+async function syncExistingJsonToDashboard() {
+    try {
+        const items = Object.entries(db).map(([id, ts]) => ({
+            nomor_wa: id.split('@')[0],
+            timestamp_ms: Number(ts) || Date.now()
+        }));
+        if (items.length === 0) return;
+
+        const res = await fetch(`${DASHBOARD_API_URL}/api/sync-wa-json`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(items)
+        });
+        const hasil = await res.json();
+        console.log(`[MYSQL SYNC] Sinkronisasi db_autoreply.json selesai (${hasil.inserted || 0} histori lama ditambahkan).`);
+    } catch (err) {
+        console.error('[MYSQL SYNC WARNING] Gagal sinkronisasi awal:', err.message);
     }
 }
 
@@ -87,7 +127,8 @@ async function startBot() {
             startBot();
         } else if (update.connection === 'open') {
             console.log('\n>>> BOT FOTOCOPY ATEKA AKTIF! <<<');
-            console.log(`Sistem Auto-Reply (Jeda ${COOLDOWN_DAYS} Hari) + Monitoring Telegram Berjalan.`);
+            console.log(`Sistem Auto-Reply (Jeda ${COOLDOWN_DAYS} Hari) + Monitoring Telegram & MySQL Berjalan.`);
+            syncExistingJsonToDashboard();
         }
     });
 
@@ -104,12 +145,10 @@ async function startBot() {
 
                 const textPesan = msg.message.conversation || msg.message.extendedTextMessage?.text || "";
 
-                // ==============================================================
                 // FITUR COMMAND #logwa: Kirim daftar nomor 24 jam ke Telegram
-                // ==============================================================
                 if (textPesan.trim().toLowerCase() === '#logwa') {
                     const now = Date.now();
-                    const batasWaktu = 24 * 60 * 60 * 1000; // 24 jam terakhir
+                    const batasWaktu = 24 * 60 * 60 * 1000;
                     let listNomor = [];
 
                     for (const [id, time] of Object.entries(db)) {
@@ -125,7 +164,6 @@ async function startBot() {
                     await sendTelegramLog(rekapTelegram);
                     continue;
                 }
-                // ==============================================================
 
                 if (msg.key.fromMe) continue;
 
@@ -136,11 +174,9 @@ async function startBot() {
 
                     const nomorPelanggan = senderId.split('@')[0];
                     const namaPelanggan = msg.pushName || 'Pelanggan';
+                    const statusPesan = `Terkirim Auto-Reply (Jeda ${COOLDOWN_DAYS} Hari)`;
                     console.log(`\n[LOG] Membalas chat otomatis ke ${nomorPelanggan}...`);
 
-                    // ==============================================================
-                    // KURIR PINTAR: Langsung baca isi file .md secara real-time
-                    // ==============================================================
                     let replyText = "Pesan otomatis sedang dalam perbaikan.";
                     if (fs.existsSync('./pesan_toko.md')) {
                         replyText = fs.readFileSync('./pesan_toko.md', 'utf-8');
@@ -163,14 +199,17 @@ async function startBot() {
                             await sock.sendMessage(senderId, { text: captionQris + "\n\n_(Sistem: File QRIS belum ada di server)_" });
                         }
 
-                        // 3. Tembak Micro-Log ke Telegram (Teks Polos Anti-Error)
-                        await sendTelegramLog(`[WA ATEKA]\nPelanggan: ${namaPelanggan}\nNomor: ${nomorPelanggan}\nStatus: Terkirim Auto-Reply (Jeda ${COOLDOWN_DAYS} Hari)`);
+                        // 3. Tembak Micro-Log ke Telegram
+                        await sendTelegramLog(`[WA ATEKA]\nPelanggan: ${namaPelanggan}\nNomor: ${nomorPelanggan}\nStatus: ${statusPesan}`);
+
+                        // 4. Setor ke Dashboard MySQL
+                        await setorKeDashboard(namaPelanggan, nomorPelanggan, statusPesan);
 
                         console.log(`[SUCCESS] Auto-reply mendarat ke ${nomorPelanggan}`);
                     } catch (error) {
                         console.error('[ERROR] Gagal membalas:', error);
                     } finally {
-                        processingUsers.delete(senderId); // Buka kunci antrean
+                        processingUsers.delete(senderId);
                     }
                 }
             }
