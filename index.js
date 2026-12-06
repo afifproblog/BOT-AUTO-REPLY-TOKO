@@ -1,18 +1,23 @@
+cd ~/BOT-AUTO-REPLY-TOKO && \
+git checkout -- README.md README.txt && \
+cat << 'EOF' > index.js
 require('dotenv').config();
-const { default: makeWASocket, useMultiFileAuthState } = require('@whiskeysockets/baileys');
+const {
+    default: makeWASocket,
+    useMultiFileAuthState,
+    fetchLatestWaWebVersion,
+    DisconnectReason
+} = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const fs = require('fs');
 const readline = require('readline');
 
 // ================= KONFIGURASI BOT =================
-const COOLDOWN_DAYS = 3; 
-const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN; 
-const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;   
+const COOLDOWN_DAYS = 3;
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
+const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 const DASHBOARD_API_URL = 'http://127.0.0.1:8000';
 // ===================================================
-
-const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-const question = (text) => new Promise((resolve) => rl.question(text, resolve));
 
 // Siapkan database lokal JSON
 const dbFile = './db_autoreply.json';
@@ -54,7 +59,7 @@ async function sendTelegramLog(pesanLog) {
             console.log('[TELEGRAM SUCCESS] Pesan berhasil masuk ke Telegram.');
         }
     } catch (err) {
-        console.error('[TELEGRAM NETWORK ERROR]', err.message);
+        console.error('[TELEGRAM NETWORK ERROR]', err.cause?.message || err.message);
     }
 }
 
@@ -108,31 +113,70 @@ function findImage(baseName) {
 
 async function startBot() {
     const { state, saveCreds } = await useMultiFileAuthState('auth_baileys');
-    const sock = makeWASocket({
-        auth: state,
-        printQRInTerminal: false,
-        logger: pino({ level: 'silent' }),
-        browser: ['Windows', 'Chrome', '11.0.0']
-    });
 
-    if (!sock.authState.creds.me && !sock.authState.creds.registered) {
-        const phoneNumber = await question('\nMasukkan nomor WhatsApp Asisten (contoh: 628xxx): ');
-        const code = await sock.requestPairingCode(phoneNumber.trim());
-        console.log(`\n========================================\nPAIRING CODE LU: ${code}\n========================================\n`);
+    // Minta nomor HP SEBELUM buka soket WA agar koneksi tidak keburu putus
+    let phoneNumber = '';
+    if (!state.creds.registered) {
+        const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+        const raw = await new Promise((resolve) =>
+            rl.question('\nMasukkan nomor WhatsApp Asisten (contoh: 628xxx): ', resolve)
+        );
+        rl.close();
+        phoneNumber = raw.replace(/[^0-9]/g, '');
     }
 
-    sock.ev.on('connection.update', (update) => {
-        if (update.connection === 'close') {
-            console.log('[SISTEM] Koneksi terputus, menyambung ulang...');
-            startBot();
-        } else if (update.connection === 'open') {
+    // Tarik versi WA Web terbaru agar tidak ditolak server (405/428)
+    let version;
+    try {
+        const latest = await fetchLatestWaWebVersion();
+        version = latest.version;
+        console.log(`[SISTEM] Menggunakan WA Web v${version.join('.')}`);
+    } catch (err) {
+        console.log('[SISTEM] Gagal cek versi WA terbaru, pakai default Baileys.');
+    }
+
+    const sock = makeWASocket({
+        ...(version ? { version } : {}),
+        auth: state,
+        logger: pino({ level: 'silent' }),
+        browser: ['Ubuntu', 'Chrome', '20.0.04']
+    });
+
+    let pairingRequested = false;
+
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('connection.update', async (update) => {
+        const { connection, lastDisconnect, qr } = update;
+
+        // Minta pairing code persis saat soket sudah terbuka & siap (event qr)
+        if (qr && !sock.authState.creds.registered && !pairingRequested && phoneNumber) {
+            pairingRequested = true;
+            try {
+                const code = await sock.requestPairingCode(phoneNumber);
+                console.log(`\n========================================\nPAIRING CODE LU: ${code}\n========================================\n`);
+            } catch (err) {
+                console.error('[ERROR] Gagal minta pairing code:', err.message);
+            }
+        }
+
+        if (connection === 'close') {
+            const statusCode = lastDisconnect?.error?.output?.statusCode;
+            const reason = lastDisconnect?.error?.message || 'unknown';
+            console.log(`[SISTEM] Koneksi terputus (code=${statusCode}, reason=${reason})`);
+
+            if (statusCode === DisconnectReason.loggedOut) {
+                console.log('[SISTEM] Sesi LOGGED OUT (401). Hapus folder auth_baileys lalu jalankan node index.js untuk login ulang.');
+                return;
+            }
+            console.log('[SISTEM] Menyambung ulang dalam 5 detik...');
+            setTimeout(startBot, 5000);
+        } else if (connection === 'open') {
             console.log('\n>>> BOT FOTOCOPY ATEKA AKTIF! <<<');
             console.log(`Sistem Auto-Reply (Jeda ${COOLDOWN_DAYS} Hari) + Monitoring Telegram & MySQL Berjalan.`);
             syncExistingJsonToDashboard();
         }
     });
-
-    sock.ev.on('creds.update', saveCreds);
 
     sock.ev.on('messages.upsert', async (m) => {
         try {
@@ -181,7 +225,7 @@ async function startBot() {
                     if (fs.existsSync('./pesan_toko.md')) {
                         replyText = fs.readFileSync('./pesan_toko.md', 'utf-8');
                     }
-                    
+
                     let captionQris = "Kirim pembayaran via QRIS.";
                     if (fs.existsSync('./pesan_qris.md')) {
                         captionQris = fs.readFileSync('./pesan_qris.md', 'utf-8');
@@ -220,3 +264,5 @@ async function startBot() {
 }
 
 startBot();
+EOF
+node -c index.js && grep -n "fetchLatestWaWebVersion" index.js
