@@ -1,6 +1,3 @@
-cd ~/BOT-AUTO-REPLY-TOKO && \
-git checkout -- README.md README.txt && \
-cat << 'EOF' > index.js
 require('dotenv').config();
 const {
     default: makeWASocket,
@@ -264,5 +261,3 @@ async function startBot() {
 }
 
 startBot();
-EOF
-node -c index.js && grep -n "fetchLatestWaWebVersion" index.js
