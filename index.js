@@ -2,8 +2,10 @@ require('dotenv').config();
 const {
     default: makeWASocket,
     useMultiFileAuthState,
+    makeCacheableSignalKeyStore,
     fetchLatestWaWebVersion,
-    DisconnectReason
+    DisconnectReason,
+    Browsers
 } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const fs = require('fs');
@@ -11,16 +13,28 @@ const readline = require('readline');
 
 // ================= KONFIGURASI BOT =================
 const COOLDOWN_DAYS = 3;
+const MAX_MSG_AGE_SECONDS = 120;
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 const DASHBOARD_API_URL = 'http://127.0.0.1:8000';
 // ===================================================
 
-// Siapkan database lokal JSON
+const logger = pino({ level: 'error' });
+
+function askQuestion(text) {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    return new Promise((resolve) => {
+        rl.question(text, (ans) => {
+            rl.close();
+            resolve(ans);
+        });
+    });
+}
+
 const dbFile = './db_autoreply.json';
 let db = {};
 if (fs.existsSync(dbFile)) {
-    try { db = JSON.parse(fs.readFileSync(dbFile)); } catch (e) { db = {}; }
+    try { db = JSON.parse(fs.readFileSync(dbFile, 'utf-8')); } catch (e) { db = {}; }
 }
 
 function saveDB() {
@@ -29,15 +43,18 @@ function saveDB() {
 
 const processingUsers = new Set();
 
-// Logika jeda auto-reply
-function shouldReply(senderId) {
-    if (processingUsers.has(senderId)) return false;
+function shouldReply(keys) {
     const now = Date.now();
-    const lastReplied = db[senderId] || 0;
-    return (now - lastReplied) >= (COOLDOWN_DAYS * 24 * 60 * 60 * 1000);
+    const cooldownMs = COOLDOWN_DAYS * 24 * 60 * 60 * 1000;
+    for (const k of keys) {
+        if (!k) continue;
+        if (processingUsers.has(k)) return false;
+        const lastReplied = db[k] || 0;
+        if ((now - lastReplied) < cooldownMs) return false;
+    }
+    return true;
 }
 
-// Fungsi Notif ke Telegram (Tetap Mandiri & Aman)
 async function sendTelegramLog(pesanLog) {
     if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
         console.error('[TELEGRAM ERROR] TELEGRAM_BOT_TOKEN atau TELEGRAM_CHAT_ID belum terbaca dari .env!');
@@ -56,11 +73,10 @@ async function sendTelegramLog(pesanLog) {
             console.log('[TELEGRAM SUCCESS] Pesan berhasil masuk ke Telegram.');
         }
     } catch (err) {
-        console.error('[TELEGRAM NETWORK ERROR]', err.cause?.message || err.message);
+        console.error('[TELEGRAM NETWORK ERROR]', err.message);
     }
 }
 
-// Fungsi Setor Data Pelanggan Baru ke Dashboard MySQL
 async function setorKeDashboard(namaPelanggan, nomorPelanggan, statusPesan) {
     try {
         await fetch(`${DASHBOARD_API_URL}/api/setor-wa`, {
@@ -78,7 +94,6 @@ async function setorKeDashboard(namaPelanggan, nomorPelanggan, statusPesan) {
     }
 }
 
-// Fungsi Sinkronisasi Histori Lama dari db_autoreply.json ke MySQL saat Bot Nyala
 async function syncExistingJsonToDashboard() {
     try {
         const items = Object.entries(db).map(([id, ts]) => ({
@@ -99,7 +114,6 @@ async function syncExistingJsonToDashboard() {
     }
 }
 
-// Fungsi Cari Gambar QRIS
 function findImage(baseName) {
     const exts = ['.png', '.jpg', '.jpeg'];
     for (const ext of exts) {
@@ -111,18 +125,6 @@ function findImage(baseName) {
 async function startBot() {
     const { state, saveCreds } = await useMultiFileAuthState('auth_baileys');
 
-    // Minta nomor HP SEBELUM buka soket WA agar koneksi tidak keburu putus
-    let phoneNumber = '';
-    if (!state.creds.registered) {
-        const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-        const raw = await new Promise((resolve) =>
-            rl.question('\nMasukkan nomor WhatsApp Asisten (contoh: 628xxx): ', resolve)
-        );
-        rl.close();
-        phoneNumber = raw.replace(/[^0-9]/g, '');
-    }
-
-    // Tarik versi WA Web terbaru agar tidak ditolak server (405/428)
     let version;
     try {
         const latest = await fetchLatestWaWebVersion();
@@ -134,59 +136,87 @@ async function startBot() {
 
     const sock = makeWASocket({
         ...(version ? { version } : {}),
-        auth: state,
-        logger: pino({ level: 'silent' }),
-        browser: ['Ubuntu', 'Chrome', '20.0.04']
+        auth: {
+            creds: state.creds,
+            keys: makeCacheableSignalKeyStore(state.keys, logger)
+        },
+        logger,
+        browser: Browsers.ubuntu('Chrome'),
+        keepAliveIntervalMs: 25000,
+        markOnlineOnConnect: false,
+        syncFullHistory: false
     });
 
-    let pairingRequested = false;
-
-    sock.ev.on('creds.update', saveCreds);
-
-    sock.ev.on('connection.update', async (update) => {
-        const { connection, lastDisconnect, qr } = update;
-
-        // Minta pairing code persis saat soket sudah terbuka & siap (event qr)
-        if (qr && !sock.authState.creds.registered && !pairingRequested && phoneNumber) {
-            pairingRequested = true;
+    if (!sock.authState.creds.registered) {
+        const rawPhone = await askQuestion('\nMasukkan nomor WhatsApp Asisten (contoh: 628xxx): ');
+        const phoneNumber = rawPhone.replace(/[^0-9]/g, '');
+        setTimeout(async () => {
             try {
                 const code = await sock.requestPairingCode(phoneNumber);
                 console.log(`\n========================================\nPAIRING CODE LU: ${code}\n========================================\n`);
+                console.log('[SISTEM] Masukkan kode di HP. Tunggu sampai muncul "BOT FOTOCOPY ATEKA AKTIF" (jangan Ctrl+C kalau reconnect otomatis 515).');
             } catch (err) {
-                console.error('[ERROR] Gagal minta pairing code:', err.message);
+                console.error('[PAIRING ERROR] Gagal minta pairing code:', err.message);
             }
-        }
+        }, 2000);
+    }
 
-        if (connection === 'close') {
-            const statusCode = lastDisconnect?.error?.output?.statusCode;
-            const reason = lastDisconnect?.error?.message || 'unknown';
-            console.log(`[SISTEM] Koneksi terputus (code=${statusCode}, reason=${reason})`);
-
+    sock.ev.on('connection.update', (update) => {
+        if (update.connection === 'close') {
+            const statusCode = update.lastDisconnect?.error?.output?.statusCode;
+            console.log(`[SISTEM] Koneksi terputus (code=${statusCode || 'unknown'}), menyambung ulang dalam 5 detik...`);
             if (statusCode === DisconnectReason.loggedOut) {
-                console.log('[SISTEM] Sesi LOGGED OUT (401). Hapus folder auth_baileys lalu jalankan node index.js untuk login ulang.');
+                console.log('[SISTEM] Sesi LOGGED OUT (401). Hapus folder auth_baileys lalu login ulang.');
                 return;
             }
-            console.log('[SISTEM] Menyambung ulang dalam 5 detik...');
             setTimeout(startBot, 5000);
-        } else if (connection === 'open') {
+        } else if (update.connection === 'open') {
             console.log('\n>>> BOT FOTOCOPY ATEKA AKTIF! <<<');
             console.log(`Sistem Auto-Reply (Jeda ${COOLDOWN_DAYS} Hari) + Monitoring Telegram & MySQL Berjalan.`);
             syncExistingJsonToDashboard();
         }
     });
 
+    sock.ev.on('creds.update', saveCreds);
+
     sock.ev.on('messages.upsert', async (m) => {
         try {
             if (!m.messages || m.messages.length === 0) return;
             for (const msg of m.messages) {
-                if (!msg.message) continue;
+                const senderId = msg.key?.remoteJid || 'unknown';
+                const altJid = msg.key?.remoteJidAlt || '';
+                const phoneJid = senderId.endsWith('@s.whatsapp.net')
+                    ? senderId
+                    : (altJid.endsWith('@s.whatsapp.net') ? altJid : senderId);
 
-                const senderId = msg.key.remoteJid;
-                if (!senderId || senderId.endsWith('@g.us') || senderId.includes('broadcast')) continue;
+                const innerMsg = msg.message?.ephemeralMessage?.message
+                    || msg.message?.viewOnceMessage?.message
+                    || msg.message?.viewOnceMessageV2?.message
+                    || msg.message;
+                const hasMsg = Boolean(innerMsg);
 
-                const textPesan = msg.message.conversation || msg.message.extendedTextMessage?.text || "";
+                const rawTs = msg.messageTimestamp;
+                const rawNum = typeof rawTs === 'number'
+                    ? rawTs
+                    : (rawTs && typeof rawTs.toNumber === 'function'
+                        ? rawTs.toNumber()
+                        : Number(rawTs?.low ?? rawTs ?? 0));
+                const msgTs = rawNum > 1e12 ? Math.floor(rawNum / 1000) : rawNum;
+                const ageSec = msgTs > 0 ? (Math.floor(Date.now() / 1000) - msgTs) : 0;
 
-                // FITUR COMMAND #logwa: Kirim daftar nomor 24 jam ke Telegram
+                if (!senderId.endsWith('@g.us') && !senderId.includes('broadcast') && senderId !== 'status@broadcast') {
+                    console.log(`[INCOMING] type=${m.type} | jid=${senderId}${altJid ? ` (alt=${altJid})` : ''} | fromMe=${msg.key?.fromMe} | hasMsg=${hasMsg} | age=${ageSec}s`);
+                }
+
+                if (!innerMsg) continue;
+                if (!senderId || senderId === 'unknown' || senderId.endsWith('@g.us') || senderId.includes('broadcast')) continue;
+
+                const textPesan = innerMsg.conversation
+                    || innerMsg.extendedTextMessage?.text
+                    || innerMsg.imageMessage?.caption
+                    || innerMsg.documentMessage?.caption
+                    || "";
+
                 if (textPesan.trim().toLowerCase() === '#logwa') {
                     const now = Date.now();
                     const batasWaktu = 24 * 60 * 60 * 1000;
@@ -208,50 +238,55 @@ async function startBot() {
 
                 if (msg.key.fromMe) continue;
 
-                if (shouldReply(senderId)) {
-                    processingUsers.add(senderId);
-                    db[senderId] = Date.now();
+                if (msgTs > 0 && ageSec > MAX_MSG_AGE_SECONDS) {
+                    console.log(`[SKIP] Pesan lama (${ageSec} dtk) dari ${senderId} diabaikan.`);
+                    continue;
+                }
+
+                const cooldownKeys = Array.from(new Set([senderId, phoneJid].filter(Boolean)));
+                if (!shouldReply(cooldownKeys)) {
+                    console.log(`[SKIP] ${phoneJid} masih dalam jeda ${COOLDOWN_DAYS} hari.`);
+                    continue;
+                }
+
+                cooldownKeys.forEach((k) => processingUsers.add(k));
+
+                const nomorPelanggan = phoneJid.split('@')[0];
+                const namaPelanggan = msg.pushName || 'Pelanggan';
+                const statusPesan = `Terkirim Auto-Reply (Jeda ${COOLDOWN_DAYS} Hari)`;
+                console.log(`\n[LOG] Membalas chat otomatis ke ${nomorPelanggan}...`);
+
+                let replyText = "Pesan otomatis sedang dalam perbaikan.";
+                if (fs.existsSync('./pesan_toko.md')) {
+                    replyText = fs.readFileSync('./pesan_toko.md', 'utf-8');
+                }
+
+                let captionQris = "Kirim pembayaran via QRIS.";
+                if (fs.existsSync('./pesan_qris.md')) {
+                    captionQris = fs.readFileSync('./pesan_qris.md', 'utf-8');
+                }
+
+                try {
+                    await sock.sendMessage(senderId, { text: replyText });
+
+                    db[phoneJid] = Date.now();
                     saveDB();
 
-                    const nomorPelanggan = senderId.split('@')[0];
-                    const namaPelanggan = msg.pushName || 'Pelanggan';
-                    const statusPesan = `Terkirim Auto-Reply (Jeda ${COOLDOWN_DAYS} Hari)`;
-                    console.log(`\n[LOG] Membalas chat otomatis ke ${nomorPelanggan}...`);
-
-                    let replyText = "Pesan otomatis sedang dalam perbaikan.";
-                    if (fs.existsSync('./pesan_toko.md')) {
-                        replyText = fs.readFileSync('./pesan_toko.md', 'utf-8');
+                    const qrisPath = findImage('qris');
+                    if (qrisPath) {
+                        await sock.sendMessage(senderId, { image: fs.readFileSync(qrisPath), caption: captionQris });
+                    } else {
+                        await sock.sendMessage(senderId, { text: captionQris + "\n\n_(Sistem: File QRIS belum ada di server)_" });
                     }
 
-                    let captionQris = "Kirim pembayaran via QRIS.";
-                    if (fs.existsSync('./pesan_qris.md')) {
-                        captionQris = fs.readFileSync('./pesan_qris.md', 'utf-8');
-                    }
+                    await sendTelegramLog(`[WA ATEKA]\nPelanggan: ${namaPelanggan}\nNomor: ${nomorPelanggan}\nStatus: ${statusPesan}`);
+                    await setorKeDashboard(namaPelanggan, nomorPelanggan, statusPesan);
 
-                    try {
-                        // 1. Kirim pesan jadwal toko
-                        await sock.sendMessage(senderId, { text: replyText });
-
-                        // 2. Kirim pesan gambar QRIS + caption
-                        const qrisPath = findImage('qris');
-                        if (qrisPath) {
-                            await sock.sendMessage(senderId, { image: fs.readFileSync(qrisPath), caption: captionQris });
-                        } else {
-                            await sock.sendMessage(senderId, { text: captionQris + "\n\n_(Sistem: File QRIS belum ada di server)_" });
-                        }
-
-                        // 3. Tembak Micro-Log ke Telegram
-                        await sendTelegramLog(`[WA ATEKA]\nPelanggan: ${namaPelanggan}\nNomor: ${nomorPelanggan}\nStatus: ${statusPesan}`);
-
-                        // 4. Setor ke Dashboard MySQL
-                        await setorKeDashboard(namaPelanggan, nomorPelanggan, statusPesan);
-
-                        console.log(`[SUCCESS] Auto-reply mendarat ke ${nomorPelanggan}`);
-                    } catch (error) {
-                        console.error('[ERROR] Gagal membalas:', error);
-                    } finally {
-                        processingUsers.delete(senderId);
-                    }
+                    console.log(`[SUCCESS] Auto-reply mendarat ke ${nomorPelanggan}`);
+                } catch (error) {
+                    console.error('[ERROR] Gagal membalas:', error);
+                } finally {
+                    cooldownKeys.forEach((k) => processingUsers.delete(k));
                 }
             }
         } catch (err) {
